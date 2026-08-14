@@ -10,6 +10,12 @@ fail() {
   exit 1
 }
 
+# True when $1 (a version string) is at least $2. An empty or unparsable $1
+# reports false, so callers fall back to the more conservative behavior.
+version_at_least() {
+  [ -n "$1" ] && [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]
+}
+
 for dependency in fzf jq git; do
   command -v "$dependency" >/dev/null 2>&1 || fail "$dependency is not installed or not on PATH"
 done
@@ -80,8 +86,20 @@ rows="$(jq -rn \
 # fzf's cursor position is one-based. Start on the tab from which the picker
 # was opened; normal character input still immediately becomes a fuzzy query.
 current_line="$(awk -F '\t' -v tab="${GOTO_CURRENT_TAB_ID:-}" '$1 == "tab" && $2 == tab { print NR; exit }' <<<"$rows")"
+
+# offset-middle needs fzf 0.52.0 and pos() needs 0.36.0. Older builds — Ubuntu
+# 24.04 still ships 0.44.1 — reject the whole --bind during option parsing and
+# exit before drawing anything, so the overlay pane would blink and vanish.
+# Degrade instead: an uncentered cursor, or no start position at all.
+fzf_version="$(fzf --version 2>/dev/null | awk '{print $1}')"
 start_binding=""
-[ -z "$current_line" ] || start_binding="load:pos(${current_line})+offset-middle"
+if [ -n "$current_line" ]; then
+  if version_at_least "$fzf_version" 0.52.0; then
+    start_binding="load:pos(${current_line})+offset-middle"
+  elif version_at_least "$fzf_version" 0.36.0; then
+    start_binding="load:pos(${current_line})"
+  fi
+fi
 
 # Ignore the user's global fzf layout/preview options: this picker owns its UI.
 choice="$(
@@ -98,7 +116,15 @@ choice="$(
     --no-preview \
     --bind 'change:first' \
     ${start_binding:+--bind "$start_binding"}
-)" || true
+)"
+fzf_status=$?
+
+# 0 selected, 1 no match, 130 aborted with esc/ctrl-c — all ordinary exits.
+# 2 means fzf refused to start (bad option, unknown action). Surface that
+# rather than closing the pane on top of the error message.
+if [ "$fzf_status" -eq 2 ]; then
+  fail "fzf could not start (exit 2, fzf ${fzf_version:-unknown}) — see the error above"
+fi
 
 [ -n "$choice" ] || exit 0
 IFS=$'\t' read -r kind target source_workspace _display _search <<<"$choice"
